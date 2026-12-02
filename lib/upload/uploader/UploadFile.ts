@@ -9,6 +9,7 @@ import type { IUpload, IUploadOptions } from './Upload.ts'
 import axios from '@nextcloud/axios'
 import { join } from '@nextcloud/paths'
 import { isPublicShare } from '@nextcloud/sharing/public'
+import logger from '../../utils/logger.ts'
 import { getMaxChunksSize, supportsPublicChunking } from '../utils/config.ts'
 import { getMtimeHeader } from '../utils/requests.ts'
 import { getChunk, initChunkWorkspace, uploadData } from '../utils/upload.ts'
@@ -95,38 +96,70 @@ export class UploadFile extends Upload implements IUpload {
 		this.status = UploadStatus.UPLOADING
 		// The `Destination` header must be a URI, so the source has to be encoded here
 		const destination = encodeUrl(this.source)
-		const temporaryUrl = await queue.add(
+		const temporaryUrl = await enqueueRequest(
+			queue,
+			this.signal,
 			() => initChunkWorkspace(destination, this.options.retries, isPublicShare(), this.options.headers, this.signal),
-			{ signal: this.signal },
 		)
+		let assembling = false
+		try {
+			await this.#putChunks(queue, temporaryUrl, destination)
+			await enqueueRequest(queue, this.signal, async () => {
+				assembling = true
+				this.status = UploadStatus.ASSEMBLING
+				await axios.request({
+					method: 'MOVE',
+					url: `${temporaryUrl}/.file`,
+					headers: {
+						...this.options.headers,
+						...getMtimeHeader(this.#file!),
+						'OC-Total-Length': this.totalBytes,
+						Destination: destination,
+					},
+				})
+			})
+		} catch (error) {
+			if (!assembling) {
+				try {
+					await axios.request({ method: 'DELETE', url: temporaryUrl, headers: this.options.headers })
+				} catch (cleanupError) {
+					logger.debug('Could not remove the temporary upload workspace', { error: cleanupError })
+				}
+			}
+			throw error
+		}
+	}
 
+	/**
+	 * Stop dispatching this file's parts on the first terminal failure.
+	 *
+	 * @param queue - Shared request queue
+	 * @param temporaryUrl - Workspace created for this file
+	 * @param destination - Encoded final URL
+	 */
+	async #putChunks(queue: PQueue, temporaryUrl: string, destination: string) {
+		const failure = new AbortController()
+		const signal = AbortSignal.any([this.signal, failure.signal])
 		const chunkSize = getMaxChunksSize(this.totalBytes)
-		const chunks = Array.from({ length: this.numberOfChunks }, (_, index) => queue.add(async () => {
-			this.signal.throwIfAborted()
-			const offset = index * chunkSize
-			const length = index === this.numberOfChunks - 1 ? this.totalBytes - offset : chunkSize
-			const chunk = await getChunk(this.#file!, offset, length)
-			await this.#uploadChunk(chunk, join(temporaryUrl, String(index + 1)), destination)
-		}, { signal: this.signal }))
+		signal.throwIfAborted()
+		const chunks = Array.from({ length: this.numberOfChunks }, (_, index) => enqueueRequest(queue, signal, async () => {
+			try {
+				const offset = index * chunkSize
+				const length = Math.min(chunkSize, this.totalBytes - offset)
+				const chunk = await getChunk(this.#file!, offset, length)
+				signal.throwIfAborted()
+				await this.#uploadChunk(chunk, join(temporaryUrl, String(index + 1)), destination, signal)
+			} catch (error) {
+				failure.abort(error)
+				throw error
+			}
+		}))
 		const results = await Promise.allSettled(chunks)
+		signal.throwIfAborted()
 		const failed = results.find((result) => result.status === 'rejected')
 		if (failed) {
 			throw failed.reason
 		}
-		await queue.add(async () => {
-			this.signal.throwIfAborted()
-			this.status = UploadStatus.ASSEMBLING
-			await axios.request({
-				method: 'MOVE',
-				url: `${temporaryUrl}/.file`,
-				headers: {
-					...this.options.headers,
-					...getMtimeHeader(this.#file!),
-					'OC-Total-Length': this.totalBytes,
-					Destination: destination,
-				},
-			})
-		}, { signal: this.signal })
 	}
 
 	/**
@@ -135,8 +168,9 @@ export class UploadFile extends Upload implements IUpload {
 	 * @param chunk - The chunk to upload
 	 * @param url - The target URL
 	 * @param destinationFile - Encoded final URL required by chunked DAV requests
+	 * @param signal - Aborts the active transfer when cancelled or a sibling part failed
 	 */
-	async #uploadChunk(chunk: Blob, url: string, destinationFile?: string) {
+	async #uploadChunk(chunk: Blob, url: string, destinationFile?: string, signal = this.signal) {
 		// Bytes of this chunk that are already accounted for in `this.uploadedBytes`.
 		// This is tracked per chunk as other chunks might be uploaded in parallel.
 		let accountedBytes = 0
@@ -147,7 +181,7 @@ export class UploadFile extends Upload implements IUpload {
 			url,
 			chunk,
 			{
-				signal: this.signal,
+				signal,
 				retries: this.options.retries,
 				destinationFile,
 				onUploadProgress: ({ bytes }) => {
@@ -192,4 +226,25 @@ async function getFile(fileHandle: File | FileSystemFileEntry): Promise<File> {
 	}
 
 	return await new Promise((resolve, reject) => fileHandle.file(resolve, reject))
+}
+
+/**
+ * Cancel queued requests immediately and wait for active network requests to settle.
+ * Once the callback starts it handles cancellation through the upload signal itself.
+ *
+ * @param queue - Shared request queue
+ * @param signal - Signal for the upload or its parts
+ * @param request - HTTP request to start when a slot is available
+ */
+function enqueueRequest<T>(queue: PQueue, signal: AbortSignal, request: () => Promise<T>) {
+	signal.throwIfAborted()
+	const queued = new AbortController()
+	const cancelQueued = () => queued.abort(signal.reason)
+	const detach = () => signal.removeEventListener('abort', cancelQueued)
+	signal.addEventListener('abort', cancelQueued, { once: true })
+	return queue.add(() => {
+		detach()
+		signal.throwIfAborted()
+		return request()
+	}, { signal: queued.signal }).finally(detach)
 }

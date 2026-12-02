@@ -99,6 +99,74 @@ describe('chunking', () => {
 	})
 })
 
+describe('chunk workspace cleanup', () => {
+	it.each(['failure', 'cancellation'])('settles active writes and skips later parts after %s', async (outcome) => {
+		const part1 = Promise.withResolvers<void>()
+		const part2 = Promise.withResolvers<void>()
+		const cause = new Error('Part failed')
+		const cleanup = new Error('Cleanup failed')
+		const writes: AxiosRequestConfig[] = []
+		const deleted: string[] = []
+		vi.mocked(axios.request).mockImplementation(async (request) => {
+			if (request.method === 'PUT' && request.headers?.Destination === '/problem') {
+				writes.push(request)
+				if (writes.length === 1) {
+					await part1.promise
+				} else if (writes.length === 2) {
+					await part2.promise
+				}
+			} else if (request.method === 'DELETE') {
+				deleted.push(request.url!)
+				throw cleanup
+			}
+			return {} as AxiosResponse
+		})
+		const queue = createQueue({ concurrency: 2 })
+		const upload = new UploadFile('/problem', createFile(3 * CHUNK_SIZE))
+		const result = upload.start(queue).catch((error: Error) => error)
+		await vi.waitFor(() => expect(writes).toHaveLength(2))
+		const sibling = new UploadFile('/other.txt', createFile(1))
+		const siblingResult = sibling.start(queue)
+		try {
+			if (outcome === 'failure') {
+				part1.reject(cause)
+			} else {
+				upload.cancel()
+			}
+			await vi.waitFor(() => expect(writes[1].signal?.aborted).toBe(true))
+			expect(deleted).toEqual([])
+		} finally {
+			part1.resolve()
+			part2.resolve()
+			await siblingResult
+			await result
+		}
+		expect(writes).toHaveLength(2)
+		expect(deleted).toEqual(requestedUrls('MKCOL'))
+		expect(requestedUrls('MOVE')).toEqual([])
+		expect(sibling.status).toBe(UploadStatus.FINISHED)
+		if (outcome === 'failure') {
+			expect(upload.error?.cause).toBe(cause)
+			expect(upload.status).toBe(UploadStatus.FAILED)
+		} else {
+			expect(upload.status).toBe(UploadStatus.CANCELLED)
+		}
+	})
+
+	it.each(['MKCOL', 'MOVE'])('preserves the unknown workspace outcome after %s fails', async (method) => {
+		const cause = new Error('Response lost')
+		vi.mocked(axios.request).mockImplementation(async (request) => {
+			if (request.method === method) {
+				throw cause
+			}
+			return {} as AxiosResponse
+		})
+		const upload = new UploadFile('/destination', createFile(CHUNK_SIZE + 1))
+		await expect(upload.start(createQueue())).rejects.toMatchObject({ cause })
+		expect(vi.mocked(axios.request).mock.calls.some(([request]) => request.method === 'DELETE')).toBe(false)
+	})
+})
+
 describe('retries', () => {
 	it.each([
 		['the default of 5', {}, 5],
