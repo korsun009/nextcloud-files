@@ -246,6 +246,18 @@ describe('UploadFileTree', () => {
 		expect(tree.status).toBe(UploadStatus.FINISHED)
 	})
 
+	it('skips an omitted filename even when it is a property of Object', async () => {
+		vi.mocked(axios.head).mockResolvedValueOnce({})
+		const directory = new Directory('/destination')
+		await directory.addChild(new File(['skipped'], 'toString'))
+		const tree = new UploadFileTree('/destination', directory, { callback: async () => ({}) })
+		const [child] = tree.initialize()
+		await tree.start(new PQueue())
+
+		expect(child.status).toBe(UploadStatus.CANCELLED)
+		expect(requestedUrls('PUT')).toEqual([])
+	})
+
 	it('skips whole folders - including their children - that the conflict callback did not return', async () => {
 		// the root directory already exists so conflicts need to be resolved
 		vi.mocked(axios.head).mockResolvedValueOnce({})

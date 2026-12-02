@@ -33,13 +33,11 @@ export function getMaxChunksSize(fileSize: number | undefined = undefined): numb
 		return 0
 	}
 
-	// If invalid return default
-	if (!Number(maxChunkSize)) {
-		return 10 * 1024 * 1024
-	}
-
-	// v2 of chunked upload requires chunks to be 5 MB at minimum
-	const minimumChunkSize = Math.max(Number(maxChunkSize), 5 * 1024 * 1024)
+	// Unconfigured servers use 10 MiB. Apply the chunk count limit to that default as well.
+	const configuredSize = Number(maxChunkSize)
+	const minimumChunkSize = Number.isFinite(configuredSize)
+		? Math.max(configuredSize, 5 * 1024 * 1024)
+		: 10 * 1024 * 1024
 
 	if (fileSize === undefined) {
 		return minimumChunkSize

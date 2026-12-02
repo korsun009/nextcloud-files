@@ -95,15 +95,18 @@ export class UploadFile extends Upload implements IUpload {
 		this.status = UploadStatus.UPLOADING
 		// The `Destination` header must be a URI, so the source has to be encoded here
 		const destination = encodeUrl(this.source)
-		const temporaryUrl = await initChunkWorkspace(destination, this.options.retries, isPublicShare(), this.options.headers)
+		const temporaryUrl = await queue.add(
+			() => initChunkWorkspace(destination, this.options.retries, isPublicShare(), this.options.headers, this.signal),
+			{ signal: this.signal },
+		)
 
-		const chunkSize = Math.floor(this.totalBytes / this.numberOfChunks)
+		const chunkSize = getMaxChunksSize(this.totalBytes)
 		const chunks = Array.from({ length: this.numberOfChunks }, (_, index) => queue.add(async () => {
 			this.signal.throwIfAborted()
 			const offset = index * chunkSize
 			const length = index === this.numberOfChunks - 1 ? this.totalBytes - offset : chunkSize
 			const chunk = await getChunk(this.#file!, offset, length)
-			await this.#uploadChunk(chunk, join(temporaryUrl, String(index)))
+			await this.#uploadChunk(chunk, join(temporaryUrl, String(index + 1)), destination)
 		}, { signal: this.signal }))
 		const results = await Promise.allSettled(chunks)
 		const failed = results.find((result) => result.status === 'rejected')
@@ -131,8 +134,9 @@ export class UploadFile extends Upload implements IUpload {
 	 *
 	 * @param chunk - The chunk to upload
 	 * @param url - The target URL
+	 * @param destinationFile - Encoded final URL required by chunked DAV requests
 	 */
-	async #uploadChunk(chunk: Blob, url: string) {
+	async #uploadChunk(chunk: Blob, url: string, destinationFile?: string) {
 		// Bytes of this chunk that are already accounted for in `this.uploadedBytes`.
 		// This is tracked per chunk as other chunks might be uploaded in parallel.
 		let accountedBytes = 0
@@ -145,6 +149,7 @@ export class UploadFile extends Upload implements IUpload {
 			{
 				signal: this.signal,
 				retries: this.options.retries,
+				destinationFile,
 				onUploadProgress: ({ bytes }) => {
 					sentBytes += bytes
 					// As this is only the sent bytes not the processed ones we only count 90%.
@@ -164,7 +169,8 @@ export class UploadFile extends Upload implements IUpload {
 				headers: {
 					...this.options.headers,
 					...getMtimeHeader(this.#file!),
-					'Content-Type': this.#file!.type,
+					'Content-Type': destinationFile ? 'application/octet-stream' : this.#file!.type,
+					...(destinationFile && { 'OC-Total-Length': this.totalBytes }),
 				},
 			},
 		)

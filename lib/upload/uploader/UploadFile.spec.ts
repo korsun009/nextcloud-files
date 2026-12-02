@@ -34,6 +34,19 @@ beforeEach(() => {
 })
 
 describe('chunking', () => {
+	it('sends one-based DAV parts with a full-size first part and the encoded destination on each request', async () => {
+		const file = createFile(CHUNK_SIZE + 1)
+		const upload = new UploadFile('/folder/name #.bin', file)
+		await upload.start(createQueue())
+		const parts = requests('PUT')
+		expect(parts.map(({ data }) => data.size)).toEqual([CHUNK_SIZE, 1])
+		expect(parts.map(({ url }) => url?.split('/').at(-1))).toEqual(['1', '2'])
+		for (const { headers } of parts) {
+			expect(headers?.Destination).toBe('/folder/name%20%23.bin')
+			expect(headers?.['OC-Total-Length']).toBe(file.size)
+		}
+	})
+
 	it('enables chunking for non-public shares', () => {
 		const uploadFile = new UploadFile('/destination', createFile(2 * CHUNK_SIZE))
 		expect(uploadFile.isChunked).toBe(true)
@@ -233,6 +246,20 @@ describe('upload status and events', () => {
 		expect(onProgress).toHaveBeenCalled()
 	})
 
+	it('throttles workspace creation together with the other DAV requests', async () => {
+		const upload = new UploadFile('/destination', createFile(2 * CHUNK_SIZE))
+		const queue = createQueue({ autoStart: false })
+		const transfer = upload.start(queue)
+		try {
+			await vi.waitFor(() => expect(queue.size).toBeGreaterThan(0))
+			expect(requests('MKCOL')).toHaveLength(0)
+		} finally {
+			queue.start()
+			await transfer
+		}
+		expect(requests('MKCOL')).toHaveLength(1)
+	})
+
 	it('chunked assemble finishes when MOVE succeeds', async () => {
 		const uploadFile = new UploadFile('/destination', createFile(4 * CHUNK_SIZE))
 		const onFinish = vi.fn()
@@ -243,7 +270,7 @@ describe('upload status and events', () => {
 		await queue.onIdle()
 
 		// the chunks are uploaded to the workspace and assembled to the destination
-		expect(requestedUrls('PUT')).toEqual([0, 1, 2, 3].map((chunk) => expect.stringMatching(new RegExp(`${WORKSPACE.source}/${chunk}$`))))
+		expect(requestedUrls('PUT')).toEqual([1, 2, 3, 4].map((chunk) => expect.stringMatching(new RegExp(`${WORKSPACE.source}/${chunk}$`))))
 		expect(requests('MOVE')).toHaveLength(1)
 		expect(requests('MOVE')[0]).toMatchObject({
 			url: expect.stringMatching(new RegExp(`${WORKSPACE.source}/.file$`)),

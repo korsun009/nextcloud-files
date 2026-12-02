@@ -318,15 +318,15 @@ export class Uploader extends TypedEventTarget<UploaderEventsMap> {
 		files: (File | FileSystemEntry)[],
 		options?: BatchUploadOptions,
 	): Promise<IUpload[]> {
+		const target = this.#resolveTarget(destination, options?.root)
+		const headers = Object.fromEntries(this.#customHeaders.entries())
 		const generation = this.#resetGeneration
 		const rootFolder = new Directory('')
-		await rootFolder.addChildren(files)
+		await rootFolder.addChildren(files, true)
 		if (generation !== this.#resetGeneration) {
 			throw new UploadCancelledError()
 		}
 		// create a meta upload to ensure all ongoing child requests are listed
-		const target = this.#resolveTarget(destination, options?.root)
-		const headers = Object.fromEntries(this.#customHeaders.entries())
 		const _callback = options?.callback
 		// The callback is adjusted to be called with the path relative to the upload target
 		// instead of the full absolute URL.

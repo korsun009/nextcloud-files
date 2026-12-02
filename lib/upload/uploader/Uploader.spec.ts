@@ -30,6 +30,37 @@ beforeEach(() => {
 })
 
 describe('Uploader', () => {
+	it('publishes the known outcomes after a later directory page or a file handle becomes unreadable', async () => {
+		const failure = new DOMException('device disconnected', 'NotReadableError')
+		const bad = {
+			isDirectory: false,
+			isFile: true,
+			name: 'bad.txt',
+			fullPath: '/incoming/bad.txt',
+			file: vi.fn((_accept: FileCallback, reject: ErrorCallback) => reject(failure)),
+		}
+		const readEntries = vi.fn()
+			.mockImplementationOnce((resolve) => resolve([new File(['ok'], 'known.txt'), bad]))
+			.mockImplementationOnce((_resolve, reject) => reject(failure))
+		const folder = {
+			isDirectory: true,
+			isFile: false,
+			name: 'incoming',
+			fullPath: '/incoming',
+			createReader: () => ({ readEntries }),
+		} as unknown as FileSystemDirectoryEntry
+		const uploader = createUploader()
+		const states = new Map<string, number>()
+		uploader.addEventListener('uploadFinished', ({ detail }) => states.set(detail.source, detail.status))
+		await expect(uploader.batchUpload('/dest', [folder, new File(['ok'], 'sibling.txt')])).rejects.toThrow()
+		expect(requestedUrls('PUT').sort()).toEqual([root + '/dest/incoming/known.txt', root + '/dest/sibling.txt'])
+		expect(states.get(root + '/dest/incoming/known.txt')).toBe(UploadStatus.FINISHED)
+		expect(states.get(root + '/dest/incoming/bad.txt')).toBe(UploadStatus.FAILED)
+		expect(states.get(root + '/dest/incoming')).toBe(UploadStatus.FAILED)
+		expect(bad.file).toHaveBeenCalledTimes(2)
+		expect(readEntries).toHaveBeenCalledTimes(2)
+	})
+
 	it('constructs with default destination and exposes status/destination', () => {
 		const uploader = new Uploader()
 		expect(uploader.status).toBe(UploaderStatus.IDLE)

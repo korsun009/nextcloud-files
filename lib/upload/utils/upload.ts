@@ -122,8 +122,9 @@ export function getChunk(file: File, start: number, length: number): Promise<Blo
  * @param retries number of retries
  * @param isPublic whether this upload is in a public share or not
  * @param customHeaders Custom HTTP headers used when creating the workspace (e.g. X-NC-Nickname for file drops)
+ * @param signal Abort signal for workspace creation
  */
-export async function initChunkWorkspace(destinationFile: string | undefined = undefined, retries: number = 5, isPublic: boolean = false, customHeaders: Record<string, string> = {}): Promise<string> {
+export async function initChunkWorkspace(destinationFile: string | undefined = undefined, retries: number = 5, isPublic: boolean = false, customHeaders: Record<string, string> = {}, signal?: AbortSignal): Promise<string> {
 	let chunksWorkspace = generateRemoteUrl('/dav/uploads/', { baseURL: getRootUrl() })
 	if (isPublic) {
 		chunksWorkspace = chunksWorkspace.replace('/remote.php/', '/public.php/')
@@ -135,7 +136,7 @@ export async function initChunkWorkspace(destinationFile: string | undefined = u
 	const hash = [...Array(16)].map(() => Math.floor(Math.random() * 16).toString(16)).join('')
 	chunksWorkspace = join(chunksWorkspace, `web-file-upload-${hash}`)
 
-	const headers = customHeaders
+	const headers = { ...customHeaders }
 	if (destinationFile) {
 		headers.Destination = destinationFile
 	}
@@ -144,6 +145,7 @@ export async function initChunkWorkspace(destinationFile: string | undefined = u
 		method: 'MKCOL',
 		url: chunksWorkspace,
 		headers,
+		signal,
 		'axios-retry': {
 			retries,
 			retryDelay: (retryCount: number, error: AxiosError) => exponentialDelay(retryCount, error, 1000),

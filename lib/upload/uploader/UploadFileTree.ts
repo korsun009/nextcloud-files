@@ -96,7 +96,7 @@ export class UploadFileTree extends Upload<IUploadFileTreeOptions> implements IU
 	 */
 	initialize(): (Upload & IUpload)[] {
 		const grandchildren: (Upload & IUpload)[] = []
-		for (const child of this.#directory.children) {
+		for (const child of [...this.#directory.children, ...this.#directory.unreadableFiles]) {
 			if (child instanceof FileTree) {
 				const upload = new UploadFileTree(
 					concatUrl(this.source, child.originalName),
@@ -127,12 +127,15 @@ export class UploadFileTree extends Upload<IUploadFileTreeOptions> implements IU
 
 		this.status = UploadStatus.UPLOADING
 		try {
+			if (this.#directory.readError && this.#children.length === 0) {
+				throw this.#directory.readError
+			}
 			await this.#createDirectory(queue)
 			this.signal.throwIfAborted()
 
 			if (this.needConflictResolution && this.options.callback) {
 				const nodes = await this.options.callback(
-					this.#directory.children.map((node) => basename(node.name)),
+					this.#children.map((child) => basename(child.source)),
 					this.source,
 				)
 				if (nodes === false) {
@@ -142,7 +145,7 @@ export class UploadFileTree extends Upload<IUploadFileTreeOptions> implements IU
 
 				for (const childUpload of this.#children) {
 					const originalName = basename(childUpload.source)
-					const newName = nodes[originalName]
+					const newName = Object.hasOwn(nodes, originalName) ? nodes[originalName] : undefined
 					if (newName === undefined) {
 						childUpload.cancel()
 					} else if (newName !== originalName) {
@@ -171,6 +174,9 @@ export class UploadFileTree extends Upload<IUploadFileTreeOptions> implements IU
 				throw failed.reason
 			}
 			this.signal.throwIfAborted()
+			if (this.#directory.readError) {
+				throw this.#directory.readError
+			}
 			this.status = UploadStatus.FINISHED
 		} catch (cause) {
 			const error = this.recordFailure(cause)

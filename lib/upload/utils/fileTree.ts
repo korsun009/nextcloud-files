@@ -14,6 +14,10 @@ import { isFileSystemDirectoryEntry, isFileSystemFileEntry } from './filesystem.
  * It allows to create virtual directories
  */
 export class Directory extends File {
+	/** A partial directory still contains every entry returned before the reader failed. */
+	readError?: Error
+	readonly unreadableFiles: FileSystemFileEntry[] = []
+
 	private _originalName: string
 	private _path: string
 	private _children: Map<string, File | this>
@@ -54,10 +58,11 @@ export class Directory extends File {
 	 * Add multiple children at once
 	 *
 	 * @param files The files to add
+	 * @param keepPartial Keep discovered siblings and retry unreadable file handles at transfer time
 	 */
-	async addChildren(files: Array<File | FileSystemEntry>): Promise<void> {
+	async addChildren(files: Array<File | FileSystemEntry>, keepPartial = false): Promise<void> {
 		for (const file of files) {
-			await this.addChild(file)
+			await this.addChild(file, keepPartial)
 		}
 	}
 
@@ -66,26 +71,39 @@ export class Directory extends File {
 	 * If it is a nested child the parents will be created if not already exist.
 	 *
 	 * @param file The child to add
+	 * @param keepPartial Keep entries found before a directory read error
 	 */
-	async addChild(file: File | FileSystemEntry) {
+	async addChild(file: File | FileSystemEntry, keepPartial = false) {
 		const rootPath = this._path && `${this._path}/`
 		if (isFileSystemFileEntry(file)) {
-			file = await new Promise<File>((resolve, reject) => (file as FileSystemFileEntry).file(resolve, reject))
+			const entry = file
+			try {
+				file = await new Promise<File>((resolve, reject) => entry.file(resolve, reject))
+			} catch (error) {
+				if (!keepPartial) {
+					throw error
+				}
+				this.unreadableFiles.push(entry)
+				return
+			}
 		} else if (isFileSystemDirectoryEntry(file)) {
-			const reader = file.createReader()
-			// `readEntries` does not necessarily return all entries at once,
-			// e.g. Chromium returns at most 100 entries per call,
-			// so we need to call it until it returns an empty array.
-			const entries: FileSystemEntry[] = []
-			let batch: FileSystemEntry[]
-			do {
-				batch = await new Promise<FileSystemEntry[]>((resolve, reject) => reader.readEntries(resolve, reject))
-				entries.push(...batch)
-			} while (batch.length > 0)
-
-			// Create a new child directory and add the entries
 			const child = new Directory(`${rootPath}${file.name}`)
-			await child.addChildren(entries)
+			try {
+				const reader = file.createReader()
+				for (;;) {
+					// Chromium can deliver one directory in several pages.
+					const page = await new Promise<FileSystemEntry[]>((resolve, reject) => reader.readEntries(resolve, reject))
+					if (page.length === 0) {
+						break
+					}
+					await child.addChildren(page, keepPartial)
+				}
+			} catch (error) {
+				if (!keepPartial) {
+					throw error
+				}
+				child.readError = error instanceof Error ? error : new Error(String(error))
+			}
 			this._children.set(file.name, child)
 			return
 		}
@@ -100,7 +118,7 @@ export class Directory extends File {
 			this._children.set(file.name, file)
 		} else {
 			// Check if file is a child
-			if (!filePath.startsWith(this._path)) {
+			if (!filePath.startsWith(rootPath)) {
 				throw new Error(`File ${filePath} is not a child of ${this._path}`)
 			}
 
@@ -116,12 +134,12 @@ export class Directory extends File {
 				const base = relPath.slice(0, relPath.indexOf('/'))
 				if (this._children.has(base)) {
 					// It is a grandchild so we can add it directly
-					await (this._children.get(base) as Directory).addChild(file)
+					await (this._children.get(base) as Directory).addChild(file, keepPartial)
 				} else {
 					// We do not know any parent of that child
 					// so we need to add a new child on the current level
 					const child = new Directory(`${rootPath}${base}`)
-					await child.addChild(file)
+					await child.addChild(file, keepPartial)
 					this._children.set(base, child)
 				}
 			}
