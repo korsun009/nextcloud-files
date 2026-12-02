@@ -11,7 +11,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { Folder } from '../../node/folder.ts'
 import { UploadStatus } from './Upload.ts'
 import { Uploader, UploaderStatus } from './Uploader.ts'
-import { fileWithPath, mockRequests } from '~/__tests__/helpers.ts'
+import { fileWithPath, mockRequests, requestedUrls } from '~/__tests__/helpers.ts'
 
 // The uploader needs the current user to set up its default destination.
 // `getCurrentUser()` caches its result, so this can not be toggled through the page state.
@@ -97,11 +97,12 @@ describe('Uploader', () => {
 
 			const uploader = createUploader()
 			const finished = whenFinished(uploader)
-			await uploader.upload('/hello.txt', new File(['hello'], 'hello.txt'))
+			const transfer = uploader.upload('/hello.txt', new File(['hello'], 'hello.txt'))
+			await vi.waitFor(() => expect(axios.request).toHaveBeenCalledOnce())
 			expect(uploader.status).toBe(UploaderStatus.UPLOADING)
 
 			resolve({} as AxiosResponse)
-			await finished
+			await Promise.all([transfer, finished])
 			expect(uploader.status).toBe(UploaderStatus.IDLE)
 		})
 
@@ -111,15 +112,61 @@ describe('Uploader', () => {
 
 			const uploader = createUploader()
 			const finished = whenFinished(uploader)
-			await uploader.upload('/hello.txt', new File(['hello'], 'hello.txt'))
+			const transfer = uploader.upload('/hello.txt', new File(['hello'], 'hello.txt'))
+			await vi.waitFor(() => expect(axios.request).toHaveBeenCalledOnce())
 			// pausing waits for the running upload, so it can not be awaited here
 			const paused = uploader.pause()
 			expect(uploader.status).toBe(UploaderStatus.PAUSED)
 
 			resolve({} as AxiosResponse)
 			await paused
-			await finished
+			await Promise.all([transfer, finished])
 		})
+	})
+
+	it.each(['explicit', 'automatic'])('handles an %s reset while the browser is enumerating a dropped directory', async (kind) => {
+		const entered = Promise.withResolvers<void>()
+		const listing = Promise.withResolvers<FileSystemEntry[]>()
+		const directory = {
+			isDirectory: true,
+			isFile: false,
+			fullPath: '/incoming',
+			name: 'incoming',
+			createReader: () => ({
+				readEntries: (accept: FileSystemEntriesCallback) => {
+					entered.resolve()
+					void listing.promise.then(accept)
+				},
+			}),
+		} as FileSystemDirectoryEntry
+		const uploader = createUploader()
+		const scan = uploader.batchUpload('/dir', [directory])
+		await entered.promise
+		if (kind === 'explicit') {
+			uploader.reset()
+			listing.resolve([])
+			await expect(scan).rejects.toThrow('cancelled')
+			expect(axios.request).not.toHaveBeenCalled()
+		} else {
+			const completed = whenFinished(uploader)
+			await uploader.upload('/old.txt', new File(['old'], 'old.txt'))
+			await completed
+			listing.resolve([])
+			const uploads = await scan
+			expect(uploads.every((upload) => upload.status === UploadStatus.FINISHED)).toBe(true)
+			expect(requestedUrls('MKCOL')).toContain(root + '/dir/incoming')
+		}
+	})
+
+	it('keeps new work queued by a finished listener', async () => {
+		const uploader = createUploader()
+		const nextTransfer = Promise.withResolvers<void>()
+		uploader.addEventListener('finished', () => {
+			void uploader.upload('/next.txt', new File(['next'], 'next.txt')).then(() => nextTransfer.resolve(), nextTransfer.reject)
+		}, { once: true })
+		await uploader.upload('/first.txt', new File(['first'], 'first.txt'))
+		await nextTransfer.promise
+		expect(requestedUrls('PUT')).toEqual([root + '/first.txt', root + '/next.txt'])
 	})
 
 	it('uploads a file and emits progress and finished events', async () => {
@@ -166,36 +213,22 @@ describe('Uploader', () => {
 	})
 
 	describe('abort signal', () => {
-		it('cancels a single upload when the signal is aborted', async () => {
+		it.each(['file', 'batch'])('cancels a queued %s upload when the signal is aborted', async (kind) => {
 			const controller = new AbortController()
-			// keep the upload queued so it can be cancelled
 			const uploader = createUploader()
 			await uploader.pause()
-
-			const upload = await uploader.upload('/hello.txt', new File(['a'], 'hello.txt'), { signal: controller.signal })
-			expect(upload.signal.aborted).toBe(false)
-
+			const file = new File(['a'], 'hello.txt')
+			const options = { signal: controller.signal }
+			const pending = kind === 'file' ? uploader.upload('/hello.txt', file, options) : uploader.batchUpload('/dir', [file], options)
+			await vi.waitFor(() => expect(uploader.queue.length).toBeGreaterThan(0))
+			const uploads = [...uploader.queue]
 			controller.abort()
-			expect(upload.signal.aborted).toBe(true)
-			expect(upload.status).toBe(UploadStatus.CANCELLED)
+			await expect(pending).rejects.toThrow()
+			expect(uploads.every((upload) => upload.status === UploadStatus.CANCELLED)).toBe(true)
+			expect(axios.request).not.toHaveBeenCalledWith(expect.objectContaining({ method: 'PUT' }))
 		})
 
-		it('cancels a batch upload when the signal is aborted', async () => {
-			const controller = new AbortController()
-			const uploads = await createUploader().batchUpload('/dir', [new File(['a'], 'a.txt')], { signal: controller.signal })
-			const batch = uploads.at(-1)!
-			expect(batch.signal.aborted).toBe(false)
-
-			controller.abort()
-			expect(batch.signal.aborted).toBe(true)
-			// the children are cancelled with the batch
-			expect(uploads[0].signal.aborted).toBe(true)
-		})
-
-		// An already aborted signal cancels the upload before it is started,
-		// but `start()` then refuses to run a cancelled upload and rejects with "Upload already started".
-		// These tests document the intended behavior and are expected to fail until this is fixed.
-		it.fails('cancels a single upload when the signal is already aborted', async () => {
+		it('cancels a single upload when the signal is already aborted', async () => {
 			const controller = new AbortController()
 			controller.abort()
 
@@ -204,7 +237,7 @@ describe('Uploader', () => {
 			expect(upload.status).toBe(UploadStatus.CANCELLED)
 		})
 
-		it.fails('cancels a batch upload when the signal is already aborted', async () => {
+		it('cancels a batch upload when the signal is already aborted', async () => {
 			const controller = new AbortController()
 			controller.abort()
 
@@ -351,12 +384,12 @@ describe('Uploader', () => {
 
 			const uploader = createUploader()
 			const finished = whenFinished(uploader)
-			await uploader.upload('/a.txt', new File(['x'.repeat(100)], 'a.txt'))
+			const first = uploader.upload('/a.txt', new File(['x'.repeat(100)], 'a.txt'))
 			await vi.waitFor(() => expect(axios.request).toHaveBeenCalledOnce())
 			// pausing waits for the running upload, so it can not be awaited here
 			const paused = uploader.pause()
 			// queuing another upload while paused must not resume the statistics
-			await uploader.upload('/b.txt', new File(['x'.repeat(100)], 'b.txt'))
+			const second = uploader.upload('/b.txt', new File(['x'.repeat(100)], 'b.txt'))
 
 			const { onUploadProgress } = vi.mocked(axios.request).mock.calls[0][0]
 			onUploadProgress!({ bytes: 50 } as AxiosProgressEvent)
@@ -365,7 +398,7 @@ describe('Uploader', () => {
 			resolve({} as AxiosResponse)
 			await paused
 			uploader.start()
-			await finished
+			await Promise.all([first, second, finished])
 		})
 	})
 })

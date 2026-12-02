@@ -101,7 +101,7 @@ describe('UploadFileTree', () => {
 	})
 
 	it('renames children through the conflict callback when MKCOL reports an existing directory', async () => {
-		// the directory was created in the meantime
+		// The directory was created in the meantime. Depth-0 PROPFIND verifies its type.
 		vi.mocked(axios.request).mockRejectedValueOnce(httpError(405))
 		const conflictCallback = vi.fn<ConflictsCallback>(async () => ({ 'root.txt': 'root-renamed.txt' }))
 
@@ -118,6 +118,49 @@ describe('UploadFileTree', () => {
 		expect(tree.children[0].source).toBe('/destination/root-renamed.txt')
 		expect(requestedUrls('PUT')).toEqual(['/destination/root-renamed.txt'])
 		expect(tree.status).toBe(UploadStatus.FINISHED)
+	})
+
+	it.each([false, true])('rejects a regular file at the directory path (with children: %s)', async (hasChildren) => {
+		const directory = new Directory('/destination')
+		if (hasChildren) {
+			await directory.addChild(new File(['data'], 'child.txt'))
+		}
+		const upload = new UploadFileTree('/destination', directory, {})
+		const children = upload.initialize()
+		vi.mocked(axios.head).mockResolvedValue({})
+		vi.mocked(axios.request).mockResolvedValue({
+			status: 207,
+			data: '<d:multistatus xmlns:d="DAV:"><d:response><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>',
+		})
+		await expect(upload.start(new PQueue())).rejects.toBeInstanceOf(UploadFailedError)
+		expect(upload.status).toBe(UploadStatus.FAILED)
+		expect(requestedUrls('PUT')).toEqual([])
+		expect(children.every((child) => child.blocked)).toBe(true)
+	})
+
+	it('keeps healthy siblings running and marks descendants blocked if MKCOL collides with a file', async () => {
+		const tree = new UploadFileTree('/destination', await createDirectoryTree(), {})
+		const [folder, sibling, nested] = tree.initialize()
+		const finished = vi.fn()
+		nested.addEventListener('finished', finished)
+		vi.mocked(axios.request).mockImplementation(async (request) => {
+			if (request.method === 'MKCOL' && request.url === folder.source) {
+				throw httpError(405)
+			}
+			if (request.method === 'PROPFIND') {
+				return { status: 207, data: '<d:multistatus xmlns:d="DAV:"><d:response/></d:multistatus>' }
+			}
+			return {}
+		})
+		await expect(tree.start(new PQueue())).rejects.toBeInstanceOf(UploadFailedError)
+		expect(tree.status).toBe(UploadStatus.FAILED)
+		expect(folder.isDirectory).toBe(true)
+		expect(folder.status).toBe(UploadStatus.FAILED)
+		expect(sibling.status).toBe(UploadStatus.FINISHED)
+		expect(nested.blocked).toBe(true)
+		expect(nested.error).toBe(folder.error)
+		expect(finished).toHaveBeenCalledOnce()
+		expect(requestedUrls('PUT')).toEqual([sibling.source])
 	})
 
 	it('rebases already initialized children when a folder is renamed', async () => {

@@ -14,6 +14,7 @@ import { defaultRemoteURL, defaultRootPath } from '../../dav/dav.ts'
 import { FileType, Folder } from '../../node/index.ts'
 import { Permission } from '../../permissions.ts'
 import logger from '../../utils/logger.ts'
+import { UploadCancelledError } from '../errors/UploadCancelledError.ts'
 import { getMaxChunksSize, getMaxParallelUploads } from '../utils/config.ts'
 import { Directory } from '../utils/fileTree.ts'
 import { Eta } from './Eta.ts'
@@ -112,6 +113,7 @@ export class Uploader extends TypedEventTarget<UploaderEventsMap> {
 	#destinationFolder: IFolder
 	#customHeaders: Map<string, string> = new Map()
 	#uploadQueue: IUpload[] = []
+	#resetGeneration = 0
 	#jobQueue: PQueue = new PQueue({
 		concurrency: getMaxParallelUploads(),
 	})
@@ -256,6 +258,11 @@ export class Uploader extends TypedEventTarget<UploaderEventsMap> {
 	}
 
 	public reset() {
+		this.#resetGeneration++
+		this.#resetQueue()
+	}
+
+	#resetQueue() {
 		for (const upload of this.#uploadQueue) {
 			if (upload.status !== UploadStatus.FINISHED && upload.status !== UploadStatus.FAILED) {
 				upload.cancel()
@@ -311,8 +318,12 @@ export class Uploader extends TypedEventTarget<UploaderEventsMap> {
 		files: (File | FileSystemEntry)[],
 		options?: BatchUploadOptions,
 	): Promise<IUpload[]> {
+		const generation = this.#resetGeneration
 		const rootFolder = new Directory('')
 		await rootFolder.addChildren(files)
+		if (generation !== this.#resetGeneration) {
+			throw new UploadCancelledError()
+		}
 		// create a meta upload to ensure all ongoing child requests are listed
 		const target = this.#resolveTarget(destination, options?.root)
 		const headers = Object.fromEntries(this.#customHeaders.entries())
@@ -325,10 +336,6 @@ export class Uploader extends TypedEventTarget<UploaderEventsMap> {
 			rootFolder,
 			{ ...options, callback, headers },
 		)
-		if (options?.signal) {
-			this.#attachAbortSignal(options.signal, upload)
-		}
-
 		const uploads = [...upload.initialize(), upload]
 		for (const upload of uploads) {
 			this.#attachEventListeners(upload)
@@ -336,7 +343,12 @@ export class Uploader extends TypedEventTarget<UploaderEventsMap> {
 		this.#uploadQueue.push(...uploads)
 		this.#startTracking()
 		this.dispatchTypedEvent('uploadStarted', new CustomEvent('uploadStarted', { detail: upload }))
-		await upload.start(this.#jobQueue)
+		if (options?.signal) {
+			this.#attachAbortSignal(options.signal, upload)
+		}
+		if (!upload.signal.aborted) {
+			await upload.start(this.#jobQueue)
+		}
 		return uploads
 	}
 
@@ -351,15 +363,16 @@ export class Uploader extends TypedEventTarget<UploaderEventsMap> {
 		const target = this.#resolveTarget(destination, options?.root)
 		const headers = Object.fromEntries(this.#customHeaders.entries())
 		const upload = new UploadFile(target, fileHandle, { ...options, headers })
-		if (options?.signal) {
-			this.#attachAbortSignal(options.signal, upload)
-		}
-
 		this.#attachEventListeners(upload)
 		this.#uploadQueue.push(upload)
 		this.#startTracking()
 		this.dispatchTypedEvent('uploadStarted', new CustomEvent('uploadStarted', { detail: upload }))
-		await upload.start(this.#jobQueue)
+		if (options?.signal) {
+			this.#attachAbortSignal(options.signal, upload)
+		}
+		if (!upload.signal.aborted) {
+			await upload.start(this.#jobQueue)
+		}
 		return upload
 	}
 
@@ -374,7 +387,9 @@ export class Uploader extends TypedEventTarget<UploaderEventsMap> {
 			upload.cancel()
 			return
 		}
-		signal.addEventListener('abort', () => upload.cancel(), { once: true })
+		const cancel = () => upload.cancel()
+		signal.addEventListener('abort', cancel, { once: true })
+		upload.addEventListener('finished', () => signal.removeEventListener('abort', cancel), { once: true })
 	}
 
 	/**
@@ -406,6 +421,9 @@ export class Uploader extends TypedEventTarget<UploaderEventsMap> {
 	 * @param event - The progress event of an upload
 	 */
 	#onProgress(event: CustomEvent<IUpload>) {
+		if (!this.#uploadQueue.includes(event.detail)) {
+			return
+		}
 		const totalBytes = this.#uploadQueue.reduce((acc, upload) => acc + upload.totalBytes, 0)
 		const uploadedBytes = this.#uploadQueue.reduce((acc, upload) => acc + upload.uploadedBytes, 0)
 		this.#eta.update(uploadedBytes, totalBytes)
@@ -431,8 +449,15 @@ export class Uploader extends TypedEventTarget<UploaderEventsMap> {
 		] as number[]
 		if (this.#uploadQueue.every((upload) => finalStates.includes(upload.status))) {
 			await this.#jobQueue.onIdle()
+			if (!this.#uploadQueue.includes(event.detail) || !this.#uploadQueue.every((item) => finalStates.includes(item.status))) {
+				return
+			}
+			const finishedCount = this.#uploadQueue.length
 			this.dispatchTypedEvent('finished', new CustomEvent('finished'))
-			this.reset()
+			// A finished listener can enqueue new work synchronously.
+			if (this.#uploadQueue.length === finishedCount && this.#uploadQueue.includes(event.detail)) {
+				this.#resetQueue()
+			}
 		}
 	}
 

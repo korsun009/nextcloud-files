@@ -4,15 +4,13 @@
  */
 
 import type PQueue from 'p-queue'
-import type { IUpload, IUploadOptions, TUploadStatus } from './Upload.ts'
+import type { IUpload, IUploadOptions } from './Upload.ts'
 
 import axios from '@nextcloud/axios'
 import { join } from '@nextcloud/paths'
 import { isPublicShare } from '@nextcloud/sharing/public'
-import { UploadCancelledError } from '../errors/UploadCancelledError.ts'
-import { UploadFailedError } from '../errors/UploadFailedError.ts'
 import { getMaxChunksSize, supportsPublicChunking } from '../utils/config.ts'
-import { getMtimeHeader, isRequestAborted } from '../utils/requests.ts'
+import { getMtimeHeader } from '../utils/requests.ts'
 import { getChunk, initChunkWorkspace, uploadData } from '../utils/upload.ts'
 import { encodeUrl } from '../utils/url.ts'
 import { Upload, UploadStatus } from './Upload.ts'
@@ -25,10 +23,6 @@ export class UploadFile extends Upload implements IUpload {
 	#file?: File
 
 	public source: string
-	public status: TUploadStatus = UploadStatus.INITIALIZED
-	public startTime?: number
-	public totalBytes: number = 0
-	public uploadedBytes: number = -1
 	public numberOfChunks: number = 1
 
 	constructor(
@@ -44,11 +38,6 @@ export class UploadFile extends Upload implements IUpload {
 
 		// private state
 		this.#fileHandle = fileHandle
-		this.signal.addEventListener('abort', () => {
-			if (this.status !== UploadStatus.FAILED) {
-				this.status = UploadStatus.CANCELLED
-			}
-		})
 	}
 
 	get isChunked(): boolean {
@@ -65,25 +54,24 @@ export class UploadFile extends Upload implements IUpload {
 		}
 
 		this.startTime = Date.now()
-		this.#file = await getFile(this.#fileHandle)
-		this.totalBytes = this.#file.size
-		this.uploadedBytes = 0
 		this.status = UploadStatus.SCHEDULED
-
 		try {
+			this.#file = await getFile(this.#fileHandle)
+			this.totalBytes = this.#file.size
+			this.uploadedBytes = 0
+			this.signal.throwIfAborted()
+
 			if (this.isChunked) {
 				this.numberOfChunks = Math.ceil(this.totalBytes / getMaxChunksSize(this.totalBytes))
 				await this.#uploadChunked(queue)
 			} else {
-				queue.add(() => this.#upload())
+				await queue.add(() => this.#upload(), { signal: this.signal })
 			}
+			this.status = UploadStatus.FINISHED
 		} catch (error) {
-			this.cancel()
-			if (error instanceof UploadCancelledError || error instanceof UploadFailedError) {
-				throw error
-			}
-			this.status = UploadStatus.FAILED
-			throw new UploadFailedError(error)
+			throw this.recordFailure(error)
+		} finally {
+			this.dispatchTypedEvent('finished', new CustomEvent('finished', { detail: this }))
 		}
 	}
 
@@ -91,20 +79,11 @@ export class UploadFile extends Upload implements IUpload {
 	 * Internal implementation of the upload process for non-chunked uploads.
 	 */
 	async #upload() {
+		this.signal.throwIfAborted()
 		this.status = UploadStatus.UPLOADING
 		const chunk = await getChunk(this.#file!, 0, this.#file!.size)
-		try {
-			await this.#uploadChunk(chunk, encodeUrl(this.source))
-			// Update progress - now we set the uploaded size to 100% of the file size
-			this.uploadedBytes = this.totalBytes
-			this.status = UploadStatus.FINISHED
-		} catch (error) {
-			if (!(error instanceof UploadCancelledError)) {
-				throw error
-			}
-		} finally {
-			this.dispatchTypedEvent('finished', new CustomEvent('finished', { detail: this }))
-		}
+		await this.#uploadChunk(chunk, encodeUrl(this.source))
+		this.uploadedBytes = this.totalBytes
 	}
 
 	/**
@@ -118,51 +97,33 @@ export class UploadFile extends Upload implements IUpload {
 		const destination = encodeUrl(this.source)
 		const temporaryUrl = await initChunkWorkspace(destination, this.options.retries, isPublicShare(), this.options.headers)
 
-		const promises: Promise<void>[] = []
 		const chunkSize = Math.floor(this.totalBytes / this.numberOfChunks)
-		for (let i = 0; i < this.numberOfChunks; i++) {
-			const offsetStart = i * chunkSize
-			const chunk = await getChunk(
-				this.#file!,
-				offsetStart,
-				i === this.numberOfChunks - 1
-					? (this.totalBytes - offsetStart) // last chunk = remaining bytes
-					: chunkSize, // all other chunks = chunkSize
-			)
-			promises.push(queue.add(async () => {
-				await this.#uploadChunk(chunk, join(temporaryUrl, String(i)))
-			}))
+		const chunks = Array.from({ length: this.numberOfChunks }, (_, index) => queue.add(async () => {
+			this.signal.throwIfAborted()
+			const offset = index * chunkSize
+			const length = index === this.numberOfChunks - 1 ? this.totalBytes - offset : chunkSize
+			const chunk = await getChunk(this.#file!, offset, length)
+			await this.#uploadChunk(chunk, join(temporaryUrl, String(index)))
+		}, { signal: this.signal }))
+		const results = await Promise.allSettled(chunks)
+		const failed = results.find((result) => result.status === 'rejected')
+		if (failed) {
+			throw failed.reason
 		}
-		this.status = UploadStatus.UPLOADING
-
-		queue.add(async () => {
-			try {
-				await Promise.all(promises)
-				// Send the assemble request
-				this.status = UploadStatus.ASSEMBLING
-				await axios.request({
-					method: 'MOVE',
-					url: `${temporaryUrl}/.file`,
-					headers: {
-						...this.options.headers,
-						...getMtimeHeader(this.#file!),
-						'OC-Total-Length': this.totalBytes,
-						Destination: destination,
-					},
-				})
-				this.status = UploadStatus.FINISHED
-			} catch (error) {
-				this.cancel()
-				if (isRequestAborted(error)) {
-					this.status = UploadStatus.CANCELLED
-					throw new UploadCancelledError(error)
-				}
-				this.status = UploadStatus.FAILED
-				throw new UploadFailedError(error)
-			} finally {
-				this.dispatchTypedEvent('finished', new CustomEvent('finished', { detail: this }))
-			}
-		})
+		await queue.add(async () => {
+			this.signal.throwIfAborted()
+			this.status = UploadStatus.ASSEMBLING
+			await axios.request({
+				method: 'MOVE',
+				url: `${temporaryUrl}/.file`,
+				headers: {
+					...this.options.headers,
+					...getMtimeHeader(this.#file!),
+					'OC-Total-Length': this.totalBytes,
+					Destination: destination,
+				},
+			})
+		}, { signal: this.signal })
 	}
 
 	/**
@@ -178,49 +139,39 @@ export class UploadFile extends Upload implements IUpload {
 		// Bytes of this chunk reported as sent by the current try
 		let sentBytes = 0
 
-		try {
-			await uploadData(
-				url,
-				chunk,
-				{
-					signal: this.signal,
-					retries: this.options.retries,
-					onUploadProgress: ({ bytes }) => {
-						sentBytes += bytes
-						// As this is only the sent bytes not the processed ones we only count 90%.
-						// When the chunk is uploaded (server acknowledged the upload) the remaining 10% will be correctly set.
-						// Rounding keeps `uploadedBytes` an integer so the accounting stays exact.
-						const accounted = Math.min(Math.round(sentBytes * 0.9), chunk.size)
-						this.uploadedBytes += accounted - accountedBytes
-						accountedBytes = accounted
-						this.dispatchTypedEvent('progress', new CustomEvent('progress', { detail: this }))
-					},
-					onUploadRetry: () => {
-						// Only discard the progress of this chunk, any other chunk is not affected by this retry
-						this.uploadedBytes -= accountedBytes
-						accountedBytes = 0
-						sentBytes = 0
-					},
-					headers: {
-						...this.options.headers,
-						...getMtimeHeader(this.#file!),
-						'Content-Type': this.#file!.type,
-					},
+		await uploadData(
+			url,
+			chunk,
+			{
+				signal: this.signal,
+				retries: this.options.retries,
+				onUploadProgress: ({ bytes }) => {
+					sentBytes += bytes
+					// As this is only the sent bytes not the processed ones we only count 90%.
+					// When the chunk is uploaded (server acknowledged the upload) the remaining 10% will be correctly set.
+					// Rounding keeps `uploadedBytes` an integer so the accounting stays exact.
+					const accounted = Math.min(Math.round(sentBytes * 0.9), chunk.size)
+					this.uploadedBytes += accounted - accountedBytes
+					accountedBytes = accounted
+					this.dispatchTypedEvent('progress', new CustomEvent('progress', { detail: this }))
 				},
-			)
+				onUploadRetry: () => {
+					// Only discard the progress of this chunk, any other chunk is not affected by this retry
+					this.uploadedBytes -= accountedBytes
+					accountedBytes = 0
+					sentBytes = 0
+				},
+				headers: {
+					...this.options.headers,
+					...getMtimeHeader(this.#file!),
+					'Content-Type': this.#file!.type,
+				},
+			},
+		)
 
-			// The server acknowledged this chunk, so account the remaining 10% of it
-			this.uploadedBytes += chunk.size - accountedBytes
-			this.dispatchTypedEvent('progress', new CustomEvent('progress', { detail: this }))
-		} catch (error) {
-			if (isRequestAborted(error)) {
-				this.status = UploadStatus.CANCELLED
-				throw new UploadCancelledError(error)
-			}
-
-			this.status = UploadStatus.FAILED
-			throw new UploadFailedError(error)
-		}
+		// The server acknowledged this chunk, so account the remaining 10% of it
+		this.uploadedBytes += chunk.size - accountedBytes
+		this.dispatchTypedEvent('progress', new CustomEvent('progress', { detail: this }))
 	}
 }
 

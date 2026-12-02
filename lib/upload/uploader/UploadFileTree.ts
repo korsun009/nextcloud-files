@@ -4,14 +4,13 @@
  */
 
 import type PQueue from 'p-queue'
-import type { IUpload, IUploadOptions, TUploadStatus } from './Upload.ts'
+import type { IUpload, IUploadOptions } from './Upload.ts'
 
 import axios, { isAxiosError } from '@nextcloud/axios'
 import { basename } from '@nextcloud/paths'
 import { UploadCancelledError } from '../errors/UploadCancelledError.ts'
-import { UploadFailedError } from '../errors/UploadFailedError.ts'
 import { Directory as FileTree } from '../utils/fileTree.ts'
-import { getMtimeHeader, isRequestAborted } from '../utils/requests.ts'
+import { getMtimeHeader } from '../utils/requests.ts'
 import { concatUrl, encodeUrl } from '../utils/url.ts'
 import { Upload, UploadStatus } from './Upload.ts'
 import { UploadFile } from './UploadFile.ts'
@@ -49,10 +48,6 @@ export class UploadFileTree extends Upload<IUploadFileTreeOptions> implements IU
 	protected needConflictResolution = true
 
 	public source: string
-	public status: TUploadStatus = UploadStatus.INITIALIZED
-	public startTime?: number
-	public totalBytes: number = 0
-	public uploadedBytes: number = -1
 
 	constructor(
 		destination: string,
@@ -67,16 +62,13 @@ export class UploadFileTree extends Upload<IUploadFileTreeOptions> implements IU
 
 		this.signal.addEventListener('abort', () => {
 			for (const child of this.#children) {
-				child.cancel()
-			}
-			if (this.status !== UploadStatus.FAILED) {
-				this.status = UploadStatus.CANCELLED
+				child.cancel(this.blocked ? this.error : undefined)
 			}
 		})
 	}
 
-	get isChunked(): boolean {
-		return false
+	get isDirectory(): boolean {
+		return true
 	}
 
 	get children(): IUpload[] {
@@ -134,59 +126,60 @@ export class UploadFileTree extends Upload<IUploadFileTreeOptions> implements IU
 		this.uploadedBytes = 0
 
 		this.status = UploadStatus.UPLOADING
-		await this.#createDirectory(queue)
+		try {
+			await this.#createDirectory(queue)
+			this.signal.throwIfAborted()
 
-		if (this.needConflictResolution && this.options.callback) {
-			const nodes = await this.options.callback(
-				this.#directory.children.map((node) => basename(node.name)),
-				this.source,
-			)
-			if (nodes === false) {
-				this.cancel()
-				return
-			}
+			if (this.needConflictResolution && this.options.callback) {
+				const nodes = await this.options.callback(
+					this.#directory.children.map((node) => basename(node.name)),
+					this.source,
+				)
+				if (nodes === false) {
+					this.cancel()
+					return
+				}
 
-			for (const childUpload of this.#children) {
-				const originalName = basename(childUpload.source)
-				const newName = nodes[originalName]
-				if (newName === undefined) {
-					childUpload.cancel()
-				} else if (newName !== originalName) {
-					// for directories this also re-bases all of their children
-					childUpload.rebase(concatUrl(this.source, newName))
+				for (const childUpload of this.#children) {
+					const originalName = basename(childUpload.source)
+					const newName = nodes[originalName]
+					if (newName === undefined) {
+						childUpload.cancel()
+					} else if (newName !== originalName) {
+						// for directories this also re-bases all of their children
+						childUpload.rebase(concatUrl(this.source, newName))
+					}
 				}
 			}
-		}
 
-		const uploads: Promise<void>[] = []
-		for (const upload of this.#children) {
-			if (upload.signal.aborted) {
-				continue
+			const uploads: Promise<void>[] = []
+			for (const upload of this.#children) {
+				if (upload.signal.aborted) {
+					continue
+				}
+
+				// for folder tree uploads store the conflict resolution state to prevent useless requests
+				if (upload instanceof UploadFileTree) {
+					upload.needConflictResolution = this.needConflictResolution
+				}
+
+				uploads.push(upload.start(queue))
 			}
-
-			// for folder tree uploads store the conflict resolution state to prevent useless requests
-			if (upload instanceof UploadFileTree) {
-				upload.needConflictResolution = this.needConflictResolution
+			const results = await Promise.allSettled(uploads)
+			const failed = results.find((result) => result.status === 'rejected')
+			if (failed) {
+				throw failed.reason
 			}
-
-			uploads.push(upload.start(queue))
-		}
-
-		try {
-			await Promise.all(uploads)
+			this.signal.throwIfAborted()
 			this.status = UploadStatus.FINISHED
-		} catch (error) {
-			this.cancel()
-			if (isRequestAborted(error)) {
-				this.status = UploadStatus.CANCELLED
-				throw new UploadCancelledError(error)
-			} else if (error instanceof UploadCancelledError) {
-				this.status = UploadStatus.CANCELLED
-				throw error
-			} else if (error instanceof UploadFailedError) {
-				this.status = UploadStatus.FAILED
-				throw error
+		} catch (cause) {
+			const error = this.recordFailure(cause)
+			for (const child of this.#children) {
+				if (child.status === UploadStatus.INITIALIZED) {
+					child.cancel(error instanceof UploadCancelledError ? undefined : error)
+				}
 			}
+			throw error
 		} finally {
 			this.dispatchTypedEvent('finished', new CustomEvent('finished', { detail: this }))
 		}
@@ -206,11 +199,13 @@ export class UploadFileTree extends Upload<IUploadFileTreeOptions> implements IU
 						...this.options.headers,
 					},
 				})
-				return // directory already exists, no need to create it
+				if (!await this.#isCollection()) {
+					throw new Error('The upload destination is not a directory')
+				}
+				return
 			} catch (error) {
-				if (isRequestAborted(error)) {
-					this.cancel()
-					return
+				if (!isAxiosError(error) || error.response?.status !== 404) {
+					throw error
 				}
 			}
 
@@ -228,13 +223,34 @@ export class UploadFileTree extends Upload<IUploadFileTreeOptions> implements IU
 				// MKCOL worked so this is a new directory, no conflict resolution needed
 				this.needConflictResolution = false
 			} catch (error) {
-				// ignore 405 Method Not Allowed as it means the directory already exists and we can continue with uploading the children
-				if (isAxiosError(error) && error.response?.status === 405) {
+				// Another request can create the directory after our HEAD. A 405 alone
+				// also occurs when a regular file occupies the target.
+				if (isAxiosError(error) && error.response?.status === 405 && await this.#isCollection()) {
 					this.needConflictResolution = true
 					return
 				}
 				throw error
 			}
+		}, { signal: this.signal })
+	}
+
+	async #isCollection(): Promise<boolean> {
+		const response = await axios.request<string>({
+			method: 'PROPFIND',
+			url: encodeUrl(this.source),
+			signal: this.signal,
+			headers: { ...this.options.headers, Depth: '0', 'Content-Type': 'application/xml' },
+			data: '<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>',
+		})
+		if (response.status !== 207 || typeof response.data !== 'string') {
+			return false
+		}
+		const document = new DOMParser().parseFromString(response.data, 'application/xml')
+		const items = document.getElementsByTagNameNS('DAV:', 'response')
+		return items.length === 1 && Array.from(items[0].getElementsByTagNameNS('DAV:', 'propstat')).some((properties) => {
+			const status = properties.getElementsByTagNameNS('DAV:', 'status')[0]?.textContent
+			const type = properties.getElementsByTagNameNS('DAV:', 'resourcetype')[0]
+			return /\s2\d\d(?:\s|$)/.test(status ?? '') && !!type?.getElementsByTagNameNS('DAV:', 'collection').length
 		})
 	}
 }

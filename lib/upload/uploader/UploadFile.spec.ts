@@ -81,8 +81,7 @@ describe('chunking', () => {
 		const uploadFile = new UploadFile('/destination', createFile(fileSize))
 		expect(uploadFile.isChunked).toBe(expectedChunks > 1)
 
-		// the chunks are calculated when the upload is started, the jobs do not need to run for this
-		await uploadFile.start(createQueue({ autoStart: false }))
+		await uploadFile.start(createQueue())
 		expect(uploadFile.numberOfChunks).toBe(expectedChunks)
 	})
 })
@@ -129,17 +128,22 @@ describe('upload status and events', () => {
 	it('is scheduled once started', async () => {
 		const uploadFile = new UploadFile('/destination', createFile(100))
 		// the queue is not started, so the upload job does not run yet
-		await uploadFile.start(createQueue({ autoStart: false }))
+		const queue = createQueue({ autoStart: false })
+		const pending = uploadFile.start(queue)
 		expect(uploadFile.status).toBe(UploadStatus.SCHEDULED)
+		queue.start()
+		await pending
 	})
 
 	it('is uploading while the request is running', async () => {
-		// the request never settles
-		mockUploads(() => new Promise(() => {}))
+		const request = Promise.withResolvers<void>()
+		mockUploads(() => request.promise)
 
 		const uploadFile = new UploadFile('/destination', createFile(100))
-		await uploadFile.start(createQueue())
-		expect(uploadFile.status).toBe(UploadStatus.UPLOADING)
+		const pending = uploadFile.start(createQueue())
+		await vi.waitFor(() => expect(uploadFile.status).toBe(UploadStatus.UPLOADING))
+		request.resolve()
+		await pending
 	})
 
 	it('is finished when the request succeeded', async () => {
@@ -166,9 +170,10 @@ describe('upload status and events', () => {
 		uploadFile.addEventListener('finished', onFinish)
 
 		const queue = createQueue()
-		await uploadFile.start(queue)
+		await expect(uploadFile.start(queue)).rejects.toBeInstanceOf(Error)
 		await queue.onIdle()
 		expect(uploadFile.status).toBe(expectedStatus)
+		expect(uploadFile.error).toBeInstanceOf(Error)
 		expect(onFinish).toHaveBeenCalledOnce()
 	})
 
@@ -177,6 +182,19 @@ describe('upload status and events', () => {
 		const queue = createQueue()
 		await uploadFile.start(queue)
 		await expect(uploadFile.start(queue)).rejects.toThrow('Upload already started')
+	})
+
+	it('publishes the terminal result if the browser cannot read the source file', async () => {
+		const error = new DOMException('Source removed', 'NotFoundError')
+		const handle = { file: (_accept: FileCallback, reject: ErrorCallback) => reject(error) } as FileSystemFileEntry
+		const upload = new UploadFile('/destination', handle)
+		const finished = vi.fn()
+		upload.addEventListener('finished', finished)
+		await expect(upload.start(createQueue())).rejects.toMatchObject({ cause: error })
+		expect(upload.status).toBe(UploadStatus.FAILED)
+		expect(upload.error?.cause).toBe(error)
+		expect(finished).toHaveBeenCalledOnce()
+		expect(requestedUrls('PUT')).toEqual([])
 	})
 
 	it('converts FileSystemFileEntry to File when starting', async () => {
@@ -235,6 +253,23 @@ describe('upload status and events', () => {
 		expect(onFinish).toHaveBeenCalledOnce()
 	})
 
+	it('keeps the upload active until assembly returns and ignores an unsafe late cancellation', async () => {
+		const assembly = Promise.withResolvers<AxiosResponse>()
+		vi.mocked(axios.request).mockImplementation(async (request) => request.method === 'MOVE' ? assembly.promise : {} as AxiosResponse)
+		const upload = new UploadFile('/destination', createFile(2 * CHUNK_SIZE))
+		const finished = vi.fn()
+		upload.addEventListener('finished', finished)
+		const transfer = upload.start(createQueue())
+		await vi.waitFor(() => expect(upload.status).toBe(UploadStatus.ASSEMBLING))
+		upload.cancel()
+		expect(upload.signal.aborted).toBe(false)
+		expect(finished).not.toHaveBeenCalled()
+		assembly.resolve({} as AxiosResponse)
+		await transfer
+		expect(upload.status).toBe(UploadStatus.FINISHED)
+		expect(finished).toHaveBeenCalledOnce()
+	})
+
 	it('keeps the source unencoded but encodes the request URL', async () => {
 		const uploadFile = new UploadFile('/destination/a b&c.txt', createFile(1, 'a b&c.txt'))
 		const queue = createQueue()
@@ -271,15 +306,18 @@ describe('chunked upload progress and status', () => {
 
 	it('is not finished while other chunks are still uploading', async () => {
 		// the last of the four chunks never settles, all others succeed
+		const last = Promise.withResolvers<void>()
 		let uploads = 0
-		mockUploads(() => (++uploads < 4 ? Promise.resolve() : new Promise(() => {})))
+		mockUploads(() => (++uploads < 4 ? Promise.resolve() : last.promise))
 
 		const uploadFile = new UploadFile('/destination', createFile(fileSize))
-		await uploadFile.start(createQueue())
+		const pending = uploadFile.start(createQueue())
 
 		// wait for the three succeeding chunks to settle
 		await vi.waitFor(() => expect(uploadFile.uploadedBytes).toBe(3 * CHUNK_SIZE))
 		expect(uploadFile.status).toBe(UploadStatus.UPLOADING)
+		last.resolve()
+		await pending
 	})
 
 	it('never reports more uploaded bytes than the file size', async () => {
@@ -336,7 +374,7 @@ describe('chunked upload progress and status', () => {
 
 		const uploadFile = new UploadFile('/destination', createFile(fileSize))
 		const queue = createQueue()
-		await uploadFile.start(queue)
+		await expect(uploadFile.start(queue)).rejects.toBeInstanceOf(Error)
 		await queue.onIdle()
 
 		expect(uploadFile.status).toBe(UploadStatus.FAILED)
@@ -355,20 +393,10 @@ function setMaxChunkSize(size: number): void {
 /**
  * Create the job queue for an upload.
  *
- * The upload does not await the jobs it adds to the queue, so a failed upload job
- * would be reported as unhandled rejection - thus the rejections are handled here.
- *
  * @param options - The queue options
  */
 function createQueue(options?: ConstructorParameters<typeof PQueue>[0]): PQueue {
-	const queue = new PQueue(options)
-	const add = queue.add.bind(queue)
-	queue.add = ((...args: Parameters<typeof add>) => {
-		const job = add(...args)
-		job.catch(() => {})
-		return job
-	}) as typeof queue.add
-	return queue
+	return new PQueue(options)
 }
 
 /**

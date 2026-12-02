@@ -6,6 +6,9 @@
 import type PQueue from 'p-queue'
 
 import { TypedEventTarget } from 'typescript-event-target'
+import { UploadCancelledError } from '../errors/UploadCancelledError.ts'
+import { UploadFailedError } from '../errors/UploadFailedError.ts'
+import { isRequestAborted } from '../utils/requests.ts'
 
 export const UploadStatus = Object.freeze({
 	/** The upload was initialized */
@@ -40,6 +43,12 @@ export interface IUpload extends TypedEventTarget<UploadEvents> {
 	 * Whether the upload is chunked or not
 	 */
 	readonly isChunked: boolean
+	/** Whether the upload represents a directory. */
+	readonly isDirectory?: boolean
+	/** The cause of a terminal error, if available. */
+	readonly error?: Error
+	/** Whether a parent folder prevented this item from starting. */
+	readonly blocked?: boolean
 	/**
 	 * The total size of the upload in bytes
 	 */
@@ -81,8 +90,23 @@ export interface IUploadOptions {
 	retries: number
 }
 
-export abstract class Upload<CustomOpts = object> extends TypedEventTarget<UploadEvents> implements Partial<IUpload> {
+export abstract class Upload<CustomOpts = object> extends TypedEventTarget<UploadEvents> implements IUpload {
 	#abortController = new AbortController()
+	public status: TUploadStatus = UploadStatus.INITIALIZED
+	public startTime?: number
+	public totalBytes = 0
+	public uploadedBytes = -1
+	public error?: Error
+	public blocked = false
+
+	public get isDirectory(): boolean {
+		return false
+	}
+
+	public get isChunked(): boolean {
+		return false
+	}
+
 	protected readonly options: IUploadOptions & CustomOpts
 
 	protected constructor(options: Partial<IUploadOptions> & CustomOpts) {
@@ -118,10 +142,31 @@ export abstract class Upload<CustomOpts = object> extends TypedEventTarget<Uploa
 	}
 
 	/**
-	 * Cancels the upload
+	 * Cancels the upload.
+	 *
+	 * @param blockedBy - The error from a parent directory that prevented this upload from starting.
 	 */
-	public cancel(): void {
+	public cancel(blockedBy?: Error): void {
+		if (this.status >= UploadStatus.ASSEMBLING) {
+			return
+		}
+		const waiting = this.status === UploadStatus.INITIALIZED
+		this.blocked = blockedBy !== undefined
+		this.error = blockedBy ?? new UploadCancelledError()
+		this.status = UploadStatus.CANCELLED
 		this.#abortController.abort()
+		if (waiting) {
+			this.dispatchTypedEvent('finished', new CustomEvent('finished', { detail: this }))
+		}
+	}
+
+	protected recordFailure(cause: unknown): Error {
+		const cancelled = this.signal.aborted || isRequestAborted(cause) || cause instanceof UploadCancelledError
+		this.status = cancelled ? UploadStatus.CANCELLED : UploadStatus.FAILED
+		this.error = cause instanceof UploadCancelledError || cause instanceof UploadFailedError
+			? cause
+			: cancelled ? new UploadCancelledError(cause) : new UploadFailedError(cause)
+		return this.error
 	}
 
 	/**

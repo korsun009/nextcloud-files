@@ -71,7 +71,12 @@ export function setPublicShare(sharingToken?: string): void {
  */
 export function mockRequests(): void {
 	vi.spyOn(axios, 'head').mockRejectedValue(httpError(404))
-	vi.spyOn(axios, 'request').mockResolvedValue({} as AxiosResponse)
+	vi.spyOn(axios, 'request').mockImplementation(async (request) => request.method === 'PROPFIND'
+		? {
+				status: 207,
+				data: '<d:multistatus xmlns:d="DAV:"><d:response><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>',
+			} as AxiosResponse
+		: {} as AxiosResponse)
 }
 
 /**
